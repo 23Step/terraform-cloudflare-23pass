@@ -1,6 +1,7 @@
 locals {
-  auth_origin = trimsuffix(trimspace(var.pass23_auth_origin), "/")
-  main_module = coalesce(var.main_module, basename(var.worker_script_path))
+  auth_origin              = trimsuffix(trimspace(var.pass23_auth_origin), "/")
+  main_module              = coalesce(var.main_module, basename(var.worker_script_path))
+  has_origin_shared_secret = var.origin_shared_secret != null ? length(trimspace(var.origin_shared_secret)) > 0 : false
 
   base_plain_text_vars = merge(
     {
@@ -23,7 +24,7 @@ locals {
     {
       PASS23_SECRET_KEY = var.pass23_secret_key
     },
-    var.origin_shared_secret != null && length(trimspace(var.origin_shared_secret)) > 0 ? {
+    local.has_origin_shared_secret ? {
       ORIGIN_SHARED_SECRET = var.origin_shared_secret
     } : {},
     var.secret_vars,
@@ -40,7 +41,7 @@ locals {
   plain_text_binding_names = sort(keys(local.base_plain_text_vars))
   secret_binding_names = sort(concat(
     ["PASS23_SECRET_KEY"],
-    var.origin_shared_secret != null && length(trimspace(var.origin_shared_secret)) > 0 ? ["ORIGIN_SHARED_SECRET"] : [],
+    local.has_origin_shared_secret ? ["ORIGIN_SHARED_SECRET"] : [],
     keys(var.secret_vars),
   ))
 }
@@ -74,7 +75,7 @@ resource "cloudflare_workers_route" "routes" {
 
   lifecycle {
     precondition {
-      condition     = var.zone_id != null && length(trimspace(var.zone_id)) > 0
+      condition     = var.zone_id != null ? length(trimspace(var.zone_id)) > 0 : false
       error_message = "zone_id must be set when route_patterns is non-empty."
     }
   }

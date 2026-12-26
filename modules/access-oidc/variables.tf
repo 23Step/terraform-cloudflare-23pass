@@ -125,7 +125,7 @@ variable "min_kyc_strength" {
   description = "Optional exact 23Pass OIDC kyc_strength claim requirement (\"lite\", \"standard\", or \"strong\"). Because Cloudflare Access OIDC claim rules match exact strings, also configure your client's Minimum Assurance Tier in 23Pass Dashboard for hierarchical enforcement (for example, Standard or higher)."
 
   validation {
-    condition     = var.min_kyc_strength == null || contains(["lite", "standard", "strong"], var.min_kyc_strength)
+    condition     = var.min_kyc_strength == null ? true : contains(["lite", "standard", "strong"], var.min_kyc_strength)
     error_message = "min_kyc_strength must be null or one of \"lite\", \"standard\", or \"strong\"."
   }
 }
