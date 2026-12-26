@@ -78,7 +78,8 @@ run "access_oidc_full_e2e" {
   assert {
     condition = anytrue([
       for rule in cloudflare_zero_trust_access_policy.pass23[0].require :
-      rule.oidc != null && rule.oidc.claim_name == "country" && rule.oidc.claim_value == "AU"
+      rule.oidc.claim_name == "country" && rule.oidc.claim_value == "AU"
+      if rule.oidc != null
     ])
     error_message = "Policy require rules must enforce OIDC claim country = AU."
   }
@@ -86,7 +87,8 @@ run "access_oidc_full_e2e" {
   assert {
     condition = anytrue([
       for rule in cloudflare_zero_trust_access_policy.pass23[0].require :
-      rule.oidc != null && rule.oidc.claim_name == "kyc_strength" && rule.oidc.claim_value == "strong"
+      rule.oidc.claim_name == "kyc_strength" && rule.oidc.claim_value == "strong"
+      if rule.oidc != null
     ])
     error_message = "Policy require rules must enforce OIDC claim kyc_strength = strong."
   }
@@ -94,7 +96,8 @@ run "access_oidc_full_e2e" {
   assert {
     condition = anytrue([
       for rule in cloudflare_zero_trust_access_policy.pass23[0].require :
-      rule.oidc != null && rule.oidc.claim_name == "hardware_key_verified" && rule.oidc.claim_value == "true"
+      rule.oidc.claim_name == "hardware_key_verified" && rule.oidc.claim_value == "true"
+      if rule.oidc != null
     ])
     error_message = "Policy require rules must enforce OIDC claim hardware_key_verified = true."
   }
@@ -102,7 +105,8 @@ run "access_oidc_full_e2e" {
   assert {
     condition = anytrue([
       for rule in cloudflare_zero_trust_access_policy.pass23[0].require :
-      rule.oidc != null && rule.oidc.claim_name == "kyc_lane" && rule.oidc.claim_value == "strong_id_sms_bank"
+      rule.oidc.claim_name == "kyc_lane" && rule.oidc.claim_value == "strong_id_sms_bank"
+      if rule.oidc != null
     ])
     error_message = "Policy require rules must include extra_oidc_claim_rules."
   }
