@@ -1,10 +1,21 @@
 name: Live Sandbox E2E (Maintainer Only)
 
+# Security design:
+# - NEVER triggered by pull_request or pull_request_target (100% isolated from external users and forks).
+# - Runs ONLY via manual workflow_dispatch on 23Step's main branch inside the protected `e2e-sandbox` Environment.
+# - Separates npm bundling (`build-worker`, zero secrets) from Cloudflare API provisioning (`e2e-live`).
+# - Refuses to target production domains (`23pass.com.au`, `23pass.com`, `23vault.com.au`, `23verify.com.au`).
+# - Always tears down ephemeral resources via `terraform destroy` plus a Cloudflare API orphan sweeper.
+#
+# IMPORTANT: Always point `vars.CLOUDFLARE_ACCOUNT_ID` at a DEDICATED FREE-TIER SANDBOX CLOUDFLARE ACCOUNT
+# (separate from any account hosting production Workers or domains). Cloudflare's `Workers Scripts: Edit`
+# permission is account-wide and cannot be scoped to a single Worker script name.
+
 on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "E2E suite to apply and destroy against the Cloudflare sandbox account"
+        description: "E2E suite to apply, verify, and destroy against the dedicated Cloudflare sandbox account"
         required: true
         default: "all"
         type: choice
@@ -12,6 +23,14 @@ on:
           - all
           - access-oidc
           - site-guard-worker
+      sweep_orphans:
+        description: "Also sweep stale e2e-* / '23Pass E2E ' sandbox resources from previously aborted runs"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: read
@@ -21,24 +40,73 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  e2e-live:
-    name: Cloudflare Live Sandbox E2E
-    if: github.repository_owner == '23Step' && github.ref == 'refs/heads/main'
+  build-worker:
+    name: Build Site Guard Worker Bundle (Zero Secrets)
+    if: github.repository_owner == '23Step' && github.ref == 'refs/heads/main' && (inputs.suite == 'all' || inputs.suite == 'site-guard-worker')
     runs-on: ubuntu-latest
-    environment: e2e-sandbox
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Check e2e-sandbox configuration
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Bundle reference worker-entry.ts (pinned deps, --ignore-scripts)
+        run: |
+          set -euo pipefail
+          BUILD_DIR="$(mktemp -d)"
+          mkdir -p /tmp/worker-artifact
+          cp modules/site-guard-worker/templates/worker-entry.ts "${BUILD_DIR}/worker-entry.ts"
+          (
+            cd "${BUILD_DIR}"
+            npm init -y >/dev/null
+            npm install --ignore-scripts --no-audit --no-fund @23pass/node@2.6.0 esbuild@0.28.2 >/dev/null
+            ./node_modules/.bin/esbuild \
+              "${BUILD_DIR}/worker-entry.ts" \
+              --bundle --format=esm --platform=neutral \
+              --conditions=worker,browser,module,import --main-fields=module,main \
+              --target=es2022 --outfile=/tmp/worker-artifact/worker.mjs
+          )
+          test -s /tmp/worker-artifact/worker.mjs
+          sha256sum /tmp/worker-artifact/worker.mjs
+
+      - name: Upload static Worker bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: site-guard-worker-bundle
+          path: /tmp/worker-artifact/worker.mjs
+          retention-days: 1
+
+  e2e-live:
+    name: Cloudflare Live Sandbox E2E
+    needs: build-worker
+    if: |
+      always() &&
+      github.repository_owner == '23Step' &&
+      github.ref == 'refs/heads/main' &&
+      (needs.build-worker.result == 'success' || needs.build-worker.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check e2e-sandbox configuration & anti-production guardrails
         id: check
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_TEAM_DOMAIN: ${{ vars.CLOUDFLARE_TEAM_DOMAIN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_SANDBOX_DOMAIN: ${{ vars.CLOUDFLARE_SANDBOX_DOMAIN }}
           E2E_SUITE: ${{ inputs.suite }}
         run: |
           set -euo pipefail
@@ -58,13 +126,47 @@ jobs:
                 echo "- \`${item}\`"
               done
               echo ""
-              echo "Configure these under **Settings -> Environments -> e2e-sandbox** (protected to \`main\` / maintainers only) and re-run."
+              echo "### Required Dedicated Sandbox Setup (Zero Production Blast Radius)"
+              echo "1. Create a **separate Free-tier Cloudflare Account** dedicated to E2E (never use your production account)."
+              echo "2. *(Optional, for live Custom Domain + Route + HTTPS Edge E2E)* Move a throwaway domain (for example \`splitspace.com.au\`) to that sandbox account and set \`vars.CLOUDFLARE_ZONE_ID\` + \`vars.CLOUDFLARE_SANDBOX_DOMAIN\`."
+              echo "3. Mint a 90-day \`CLOUDFLARE_API_TOKEN\` scoped strictly to that **sandbox Account ID** (and optional throwaway Zone ID) with:"
+              echo "   - \`Account -> Workers Scripts: Edit\`"
+              echo "   - \`Account -> Access: Organizations, Identity Providers, and Groups: Edit\`"
+              echo "   - \`Account -> Access: Apps and Policies: Edit\`"
+              echo "   - *(Optional, only if using a throwaway zone)* \`Zone -> Workers Routes: Edit\` and \`Zone -> DNS: Edit\` scoped solely to the throwaway zone."
             } >> "${GITHUB_STEP_SUMMARY}"
             echo "configured=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
+          # Hard anti-production domain guardrail
+          if [[ -n "${CLOUDFLARE_SANDBOX_DOMAIN}" ]]; then
+            LOWER_DOMAIN="$(printf '%s' "${CLOUDFLARE_SANDBOX_DOMAIN}" | tr '[:upper:]' '[:lower:]')"
+            case "${LOWER_DOMAIN}" in
+              23pass.com.au|*.23pass.com.au|23pass.com|*.23pass.com|23vault.com.au|*.23vault.com.au|23verify.com.au|*.23verify.com.au)
+                echo "::error::Refusing to run live E2E against production domain '${CLOUDFLARE_SANDBOX_DOMAIN}'. Use a dedicated throwaway domain in a separate sandbox Cloudflare account."
+                exit 1
+                ;;
+            esac
+            if [[ ! "${LOWER_DOMAIN}" =~ ^[a-z0-9][a-z0-9.-]+\.[a-z]{2,}$ ]]; then
+              echo "::error::CLOUDFLARE_SANDBOX_DOMAIN must be a valid domain name."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "${CLOUDFLARE_ZONE_ID}" && -z "${CLOUDFLARE_SANDBOX_DOMAIN}" ]]; then
+            echo "::error::CLOUDFLARE_SANDBOX_DOMAIN must be set whenever CLOUDFLARE_ZONE_ID is configured."
+            exit 1
+          fi
+
           echo "configured=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Download pre-built Worker bundle artifact
+        if: steps.check.outputs.configured == 'true' && (inputs.suite == 'all' || inputs.suite == 'site-guard-worker')
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: site-guard-worker-bundle
+          path: /tmp/worker-artifact
 
       - name: Setup Terraform
         if: steps.check.outputs.configured == 'true'
@@ -73,40 +175,26 @@ jobs:
           terraform_version: "1.10.5"
           terraform_wrapper: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 22 (for orphan sweeper only — no npm install)
         if: steps.check.outputs.configured == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
-      - name: Prepare ephemeral sandbox workspace
+      - name: Prepare ephemeral sandbox Terraform configuration
         if: steps.check.outputs.configured == 'true'
         env:
           RUN_ID: ${{ github.run_id }}
           E2E_SUITE: ${{ inputs.suite }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_TEAM_DOMAIN: ${{ vars.CLOUDFLARE_TEAM_DOMAIN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_SANDBOX_DOMAIN: ${{ vars.CLOUDFLARE_SANDBOX_DOMAIN }}
         run: |
           set -euo pipefail
           REPO_DIR="$(pwd)"
           WORK_DIR="/tmp/e2e-cloudflare-${RUN_ID}"
           mkdir -p "${WORK_DIR}"
-
-          if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "site-guard-worker" ]]; then
-            BUILD_DIR="${WORK_DIR}/worker-build"
-            mkdir -p "${BUILD_DIR}"
-            cp "${REPO_DIR}/modules/site-guard-worker/templates/worker-entry.ts" "${BUILD_DIR}/worker-entry.ts"
-            (
-              cd "${BUILD_DIR}"
-              npm init -y >/dev/null
-              npm install --no-audit --no-fund @23pass/node esbuild >/dev/null
-              ./node_modules/.bin/esbuild \
-                "${BUILD_DIR}/worker-entry.ts" \
-                --bundle --format=esm --platform=neutral \
-                --conditions=worker,browser,module,import --main-fields=module,main \
-                --target=es2022 --outfile="${WORK_DIR}/worker.mjs"
-            )
-          fi
 
           ENABLE_ACCESS="false"
           ENABLE_WORKER="false"
@@ -115,6 +203,32 @@ jobs:
           fi
           if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "site-guard-worker" ]]; then
             ENABLE_WORKER="true"
+            cp /tmp/worker-artifact/worker.mjs "${WORK_DIR}/worker.mjs"
+          fi
+
+          ACCESS_APPS_HCL="{}"
+          WORKER_ZONE_HCL="null"
+          WORKER_CUSTOM_DOMAINS_HCL="[]"
+          WORKER_ROUTE_PATTERNS_HCL="[]"
+
+          if [[ -n "${CLOUDFLARE_SANDBOX_DOMAIN}" ]]; then
+            ACCESS_APPS_HCL=$(cat <<APPS
+          {
+            e2e_app = {
+              name                      = "23Pass E2E App ${RUN_ID}"
+              domain                    = "access-e2e-${RUN_ID}.${CLOUDFLARE_SANDBOX_DOMAIN}"
+              auto_redirect_to_identity = true
+              app_launcher_visible      = false
+              attach_default_policy     = true
+            }
+          }
+          APPS
+            )
+            if [[ -n "${CLOUDFLARE_ZONE_ID}" ]]; then
+              WORKER_ZONE_HCL="\"${CLOUDFLARE_ZONE_ID}\""
+              WORKER_CUSTOM_DOMAINS_HCL="[\"worker-e2e-${RUN_ID}.${CLOUDFLARE_SANDBOX_DOMAIN}\"]"
+              WORKER_ROUTE_PATTERNS_HCL="[\"route-e2e-${RUN_ID}.${CLOUDFLARE_SANDBOX_DOMAIN}/*\"]"
+            fi
           fi
 
           cat > "${WORK_DIR}/main.tf" <<EOF
@@ -142,6 +256,7 @@ jobs:
             access_pass23_oidc_client_id     = "e2e_client_${RUN_ID}"
             access_pass23_oidc_client_secret = "e2e_secret_${RUN_ID}"
             access_require_au_country        = true
+            access_applications              = ${ACCESS_APPS_HCL}
 
             enable_site_guard_worker    = ${ENABLE_WORKER}
             worker_script_name          = "e2e-${RUN_ID}-23pass"
@@ -150,6 +265,9 @@ jobs:
             worker_pass23_secret_key    = "sk_test_e2e_${RUN_ID}"
             worker_upstream_origin      = "https://example.com"
             worker_origin_shared_secret = "e2e_origin_secret_${RUN_ID}"
+            worker_zone_id              = ${WORKER_ZONE_HCL}
+            worker_custom_domains       = ${WORKER_CUSTOM_DOMAINS_HCL}
+            worker_route_patterns       = ${WORKER_ROUTE_PATTERNS_HCL}
           }
 
           output "access_oidc" {
@@ -174,6 +292,44 @@ jobs:
           terraform plan -detailed-exitcode -input=false
           terraform output -json > /tmp/e2e-outputs.json
 
+      - name: Verify live HTTPS Cloudflare Edge Site Guard enforcement
+        if: steps.check.outputs.configured == 'true' && (inputs.suite == 'all' || inputs.suite == 'site-guard-worker') && vars.CLOUDFLARE_ZONE_ID != '' && vars.CLOUDFLARE_SANDBOX_DOMAIN != ''
+        env:
+          RUN_ID: ${{ github.run_id }}
+          CLOUDFLARE_SANDBOX_DOMAIN: ${{ vars.CLOUDFLARE_SANDBOX_DOMAIN }}
+        run: |
+          set -euo pipefail
+          HOST="worker-e2e-${RUN_ID}.${CLOUDFLARE_SANDBOX_DOMAIN}"
+          echo "Waiting for Cloudflare Edge TLS + DNS on https://${HOST}/__edge-health ..."
+
+          HEALTH_OK="false"
+          for attempt in $(seq 1 30); do
+            BODY="$(curl -fsS --max-time 5 "https://${HOST}/__edge-health" 2>/dev/null || true)"
+            if echo "${BODY}" | grep -q '"ok":true' && echo "${BODY}" | grep -q '"configured":true'; then
+              echo "Edge health check passed on attempt ${attempt}: ${BODY}"
+              HEALTH_OK="true"
+              break
+            fi
+            sleep 3
+          done
+          if [[ "${HEALTH_OK}" != "true" ]]; then
+            echo "::error::Timed out waiting for https://${HOST}/__edge-health to return configured=true."
+            exit 1
+          fi
+
+          # Browser request to protected /admin/* must redirect to https://auth.23pass.com/
+          ADMIN_HEADERS="$(curl -sS --max-time 10 -D - -o /dev/null -H "Accept: text/html" "https://${HOST}/admin/e2e-check")"
+          ADMIN_STATUS="$(printf '%s\n' "${ADMIN_HEADERS}" | awk 'NR==1{print $2}')"
+          ADMIN_LOCATION="$(printf '%s\n' "${ADMIN_HEADERS}" | grep -i '^location:' | head -n1 | tr -d '\r')"
+          echo "Protected browser /admin/e2e-check -> HTTP ${ADMIN_STATUS} (${ADMIN_LOCATION})"
+          test "${ADMIN_STATUS}" = "302"
+          echo "${ADMIN_LOCATION}" | grep -qi 'https://auth\.23pass\.com/'
+
+          # JSON API request to protected /admin/* must be rejected with HTTP 401 at the edge
+          API_STATUS="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -H "Accept: application/json" "https://${HOST}/admin/e2e-check")"
+          echo "Protected JSON API /admin/e2e-check -> HTTP ${API_STATUS}"
+          test "${API_STATUS}" = "401"
+
       - name: Destroy ephemeral sandbox resources
         if: always() && steps.check.outputs.configured == 'true'
         env:
@@ -186,3 +342,105 @@ jobs:
             cd "${WORK_DIR}"
             terraform destroy -auto-approve -input=false
           fi
+
+      - name: Verify zero leaked Cloudflare sandbox resources (orphan sweeper)
+        if: always() && steps.check.outputs.configured == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          SWEEP_ALL: ${{ inputs.sweep_orphans }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_SANDBOX_DOMAIN: ${{ vars.CLOUDFLARE_SANDBOX_DOMAIN }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const token = process.env.CLOUDFLARE_API_TOKEN;
+          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+          const zoneId = process.env.CLOUDFLARE_ZONE_ID || '';
+          const sandboxDomain = (process.env.CLOUDFLARE_SANDBOX_DOMAIN || '').toLowerCase();
+          const runId = process.env.RUN_ID;
+          const sweepAll = process.env.SWEEP_ALL === 'true';
+
+          const workerPrefix = sweepAll ? 'e2e-' : `e2e-${runId}-`;
+          const accessPrefix = sweepAll ? '23Pass E2E ' : `23Pass E2E ${runId}`;
+          const policyPrefix = sweepAll ? '23Pass E2E Policy ' : `23Pass E2E Policy ${runId}`;
+          const appPrefix = sweepAll ? '23Pass E2E App ' : `23Pass E2E App ${runId}`;
+          const domainPrefix = sweepAll ? 'worker-e2e-' : `worker-e2e-${runId}.`;
+          const routePrefix = sweepAll ? 'route-e2e-' : `route-e2e-${runId}.`;
+
+          async function cf(method, path) {
+            const res = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
+              method,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.success === false) {
+              console.warn(`[sweeper] ${method} ${path} -> HTTP ${res.status}`, data.errors || '');
+              return null;
+            }
+            return data.result;
+          }
+
+          // 1. Custom Domains
+          const domains = (await cf('GET', `/accounts/${accountId}/workers/domains`)) || [];
+          for (const d of domains) {
+            const host = String(d.hostname || '').toLowerCase();
+            if (host.startsWith(domainPrefix) && (!sandboxDomain || host.endsWith(`.${sandboxDomain}`))) {
+              console.log(`Sweeping leaked Custom Domain: ${host} (${d.id})`);
+              await cf('DELETE', `/accounts/${accountId}/workers/domains/${d.id}`);
+            }
+          }
+
+          // 2. Zone Routes (if throwaway zone configured)
+          if (zoneId) {
+            const routes = (await cf('GET', `/zones/${zoneId}/workers/routes`)) || [];
+            for (const r of routes) {
+              const pat = String(r.pattern || '').toLowerCase();
+              if (pat.startsWith(routePrefix) && (!sandboxDomain || pat.includes(`.${sandboxDomain}/`))) {
+                console.log(`Sweeping leaked Worker Route: ${pat} (${r.id})`);
+                await cf('DELETE', `/zones/${zoneId}/workers/routes/${r.id}`);
+              }
+            }
+          }
+
+          // 3. Workers Scripts
+          const scripts = (await cf('GET', `/accounts/${accountId}/workers/scripts`)) || [];
+          for (const s of scripts) {
+            const id = String(s.id || '');
+            if (id.startsWith(workerPrefix) && id.endsWith('-23pass')) {
+              console.log(`Sweeping leaked Worker Script: ${id}`);
+              await cf('DELETE', `/accounts/${accountId}/workers/scripts/${encodeURIComponent(id)}`);
+            }
+          }
+
+          // 4. Access Applications -> Policies -> Identity Providers
+          const apps = (await cf('GET', `/accounts/${accountId}/access/apps`)) || [];
+          for (const a of apps) {
+            if (String(a.name || '').startsWith(appPrefix)) {
+              console.log(`Sweeping leaked Access App: ${a.name} (${a.id})`);
+              await cf('DELETE', `/accounts/${accountId}/access/apps/${a.id}`);
+            }
+          }
+
+          const policies = (await cf('GET', `/accounts/${accountId}/access/policies`)) || [];
+          for (const p of policies) {
+            if (String(p.name || '').startsWith(policyPrefix)) {
+              console.log(`Sweeping leaked Access Policy: ${p.name} (${p.id})`);
+              await cf('DELETE', `/accounts/${accountId}/access/policies/${p.id}`);
+            }
+          }
+
+          const idps = (await cf('GET', `/accounts/${accountId}/access/identity_providers`)) || [];
+          for (const i of idps) {
+            if (String(i.name || '').startsWith(accessPrefix)) {
+              console.log(`Sweeping leaked Access IdP: ${i.name} (${i.id})`);
+              await cf('DELETE', `/accounts/${accountId}/access/identity_providers/${i.id}`);
+            }
+          }
+
+          console.log('Cloudflare sandbox orphan verification complete.');
+          NODE
