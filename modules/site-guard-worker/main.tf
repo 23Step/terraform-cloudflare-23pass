@@ -1,7 +1,7 @@
 locals {
   auth_origin              = trimsuffix(trimspace(var.pass23_auth_origin), "/")
   main_module              = coalesce(var.main_module, basename(var.worker_script_path))
-  has_origin_shared_secret = var.origin_shared_secret != null ? length(trimspace(var.origin_shared_secret)) > 0 : false
+  has_origin_shared_secret = nonsensitive(var.origin_shared_secret != null ? length(trimspace(var.origin_shared_secret)) > 0 : false)
 
   base_plain_text_vars = merge(
     {
@@ -42,7 +42,7 @@ locals {
   secret_binding_names = sort(concat(
     ["PASS23_SECRET_KEY"],
     local.has_origin_shared_secret ? ["ORIGIN_SHARED_SECRET"] : [],
-    keys(var.secret_vars),
+    nonsensitive(keys(var.secret_vars)),
   ))
 }
 

@@ -1,4 +1,4 @@
-name: Validate Terraform & OpenTofu Modules
+name: Validate, Test & E2E (Fork-Safe)
 
 on:
   push:
@@ -10,16 +10,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   terraform:
-    name: Terraform fmt & validate
+    name: Terraform fmt, validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -41,15 +48,21 @@ jobs:
             (cd "${dir}" && terraform init -backend=false -input=false && terraform validate)
           done
 
+      - name: Run Terraform native tests
+        run: terraform test -verbose
+
   tflint:
     name: TFLint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup TFLint
-        uses: terraform-linters/setup-tflint@v4
+        uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
         with:
           tflint_version: latest
 
@@ -60,14 +73,17 @@ jobs:
         run: tflint --recursive --config "$(pwd)/.tflint.hcl"
 
   opentofu:
-    name: OpenTofu validate
+    name: OpenTofu validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: "1.9.0"
           tofu_wrapper: false
@@ -85,3 +101,45 @@ jobs:
             echo "=== OpenTofu validating ${dir} ==="
             (cd "${dir}" && tofu init -backend=false -input=false && tofu validate)
           done
+
+      - name: Run OpenTofu native tests
+        run: tofu test -verbose
+
+  e2e-worker-runtime:
+    name: E2E Site Guard Worker Runtime (Zero-Secret)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Bundle worker-entry.ts & run zero-secret runtime E2E
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          cp "${REPO_DIR}/modules/site-guard-worker/templates/worker-entry.ts" "${TMP_DIR}/worker-entry.ts"
+          cd "${TMP_DIR}"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @23pass/node esbuild
+
+          ./node_modules/.bin/esbuild \
+            "${TMP_DIR}/worker-entry.ts" \
+            --bundle \
+            --format=esm \
+            --platform=neutral \
+            --conditions=worker,browser,module,import \
+            --main-fields=module,main \
+            --target=es2022 \
+            --outfile="${TMP_DIR}/worker.mjs"
+
+          WORKER_BUNDLE_PATH="${TMP_DIR}/worker.mjs" node "${REPO_DIR}/tests/e2e/worker-runtime.mjs"

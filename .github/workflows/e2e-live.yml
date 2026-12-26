@@ -1,0 +1,188 @@
+name: Live Sandbox E2E (Maintainer Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "E2E suite to apply and destroy against the Cloudflare sandbox account"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - access-oidc
+          - site-guard-worker
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-live-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  e2e-live:
+    name: Cloudflare Live Sandbox E2E
+    if: github.repository_owner == '23Step' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check e2e-sandbox configuration
+        id: check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_TEAM_DOMAIN: ${{ vars.CLOUDFLARE_TEAM_DOMAIN }}
+          E2E_SUITE: ${{ inputs.suite }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${CLOUDFLARE_API_TOKEN}" ]] || missing+=("secret: CLOUDFLARE_API_TOKEN")
+          [[ -n "${CLOUDFLARE_ACCOUNT_ID}" ]] || missing+=("var: CLOUDFLARE_ACCOUNT_ID")
+          if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "access-oidc" ]]; then
+            [[ -n "${CLOUDFLARE_TEAM_DOMAIN}" ]] || missing+=("var: CLOUDFLARE_TEAM_DOMAIN")
+          fi
+
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            {
+              echo "## Cloudflare Live Sandbox E2E — Setup Required"
+              echo ""
+              echo "Skipping live apply cleanly because the \`e2e-sandbox\` GitHub Environment is missing:"
+              for item in "${missing[@]}"; do
+                echo "- \`${item}\`"
+              done
+              echo ""
+              echo "Configure these under **Settings -> Environments -> e2e-sandbox** (protected to \`main\` / maintainers only) and re-run."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "configured=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Terraform
+        if: steps.check.outputs.configured == 'true'
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Setup Node.js 22
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Prepare ephemeral sandbox workspace
+        if: steps.check.outputs.configured == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          E2E_SUITE: ${{ inputs.suite }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_TEAM_DOMAIN: ${{ vars.CLOUDFLARE_TEAM_DOMAIN }}
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          WORK_DIR="/tmp/e2e-cloudflare-${RUN_ID}"
+          mkdir -p "${WORK_DIR}"
+
+          if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "site-guard-worker" ]]; then
+            BUILD_DIR="${WORK_DIR}/worker-build"
+            mkdir -p "${BUILD_DIR}"
+            cp "${REPO_DIR}/modules/site-guard-worker/templates/worker-entry.ts" "${BUILD_DIR}/worker-entry.ts"
+            (
+              cd "${BUILD_DIR}"
+              npm init -y >/dev/null
+              npm install --no-audit --no-fund @23pass/node esbuild >/dev/null
+              ./node_modules/.bin/esbuild \
+                "${BUILD_DIR}/worker-entry.ts" \
+                --bundle --format=esm --platform=neutral \
+                --conditions=worker,browser,module,import --main-fields=module,main \
+                --target=es2022 --outfile="${WORK_DIR}/worker.mjs"
+            )
+          fi
+
+          ENABLE_ACCESS="false"
+          ENABLE_WORKER="false"
+          if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "access-oidc" ]]; then
+            ENABLE_ACCESS="true"
+          fi
+          if [[ "${E2E_SUITE}" == "all" || "${E2E_SUITE}" == "site-guard-worker" ]]; then
+            ENABLE_WORKER="true"
+          fi
+
+          cat > "${WORK_DIR}/main.tf" <<EOF
+          terraform {
+            required_version = ">= 1.6.0"
+            required_providers {
+              cloudflare = {
+                source  = "cloudflare/cloudflare"
+                version = ">= 5.0.0, < 6.0.0"
+              }
+            }
+          }
+
+          provider "cloudflare" {}
+
+          module "pass23" {
+            source = "${REPO_DIR}"
+
+            account_id = "${CLOUDFLARE_ACCOUNT_ID}"
+
+            enable_access_oidc               = ${ENABLE_ACCESS}
+            access_team_domain               = "${CLOUDFLARE_TEAM_DOMAIN:-sandbox}"
+            access_idp_name                  = "23Pass E2E ${RUN_ID}"
+            access_policy_name               = "23Pass E2E Policy ${RUN_ID}"
+            access_pass23_oidc_client_id     = "e2e_client_${RUN_ID}"
+            access_pass23_oidc_client_secret = "e2e_secret_${RUN_ID}"
+            access_require_au_country        = true
+
+            enable_site_guard_worker    = ${ENABLE_WORKER}
+            worker_script_name          = "e2e-${RUN_ID}-23pass"
+            worker_script_path          = "${WORK_DIR}/worker.mjs"
+            worker_pass23_site_key      = "pk_test_e2e_${RUN_ID}"
+            worker_pass23_secret_key    = "sk_test_e2e_${RUN_ID}"
+            worker_upstream_origin      = "https://example.com"
+            worker_origin_shared_secret = "e2e_origin_secret_${RUN_ID}"
+          }
+
+          output "access_oidc" {
+            value = module.pass23.access_oidc
+          }
+
+          output "site_guard_worker" {
+            value = module.pass23.site_guard_worker
+          }
+          EOF
+
+      - name: Apply ephemeral resources & verify zero drift
+        if: steps.check.outputs.configured == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "/tmp/e2e-cloudflare-${RUN_ID}"
+          terraform init -input=false
+          terraform apply -auto-approve -input=false
+          terraform plan -detailed-exitcode -input=false
+          terraform output -json > /tmp/e2e-outputs.json
+
+      - name: Destroy ephemeral sandbox resources
+        if: always() && steps.check.outputs.configured == 'true'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="/tmp/e2e-cloudflare-${RUN_ID}"
+          if [[ -d "${WORK_DIR}" && -f "${WORK_DIR}/main.tf" ]]; then
+            cd "${WORK_DIR}"
+            terraform destroy -auto-approve -input=false
+          fi

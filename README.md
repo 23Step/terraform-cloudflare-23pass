@@ -90,6 +90,12 @@ module "site_guard_worker" {
 - [`examples/access-oidc-only`](examples/access-oidc-only) — Minimal Cloudflare Zero Trust Access OIDC + protected app
 - [`examples/site-guard-worker-only`](examples/site-guard-worker-only) — Minimal Edge Site Guard Worker + custom domain & zone route
 
+## Testing & CI Security
+
+- **Fork-safe zero-secret CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on `push` and `pull_request` (never `pull_request_target`) with `permissions: { contents: read }`, `persist-credentials: false`, and zero cloud credentials. Executes `terraform fmt`/`validate`/`test`, `tofu validate`/`test` (inline `mock_provider` tests in [`tests/`](tests/)), `tflint`, and a real zero-secret Worker runtime E2E (`e2e-worker-runtime`) that bundles [`worker-entry.ts`](modules/site-guard-worker/templates/worker-entry.ts) with `@23pass/node` and verifies live `fetch()` routing, header/cookie anti-spoofing, `/admin/*` gating, and `/__23pass/callback` handling.
+- **Maintainer-only live sandbox E2E ([`.github/workflows/e2e-live.yml`](.github/workflows/e2e-live.yml))**: `workflow_dispatch`-only with strict `choice` inputs, guarded by `github.repository_owner == '23Step' && github.ref == 'refs/heads/main'` and isolated to the protected `e2e-sandbox` GitHub Environment. Applies ephemeral `e2e-<run_id>` resources, asserts zero drift (`terraform plan -detailed-exitcode`), and guarantees teardown in `if: always()`.
+- **Supply-chain hardening**: Every GitHub Action across all workflows is pinned to an immutable full 40-character commit SHA.
+
 ## Official 23Step Terraform & OpenTofu Modules
 
 | Repository | Registry Source | Site Guard (Route Guard) | 3FA Login & Enterprise SSO |
